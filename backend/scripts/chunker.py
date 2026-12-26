@@ -1,16 +1,16 @@
 from ingest import clone_repo, read_files
 
-CHUNK_LINES = 40   # lines per chunk
-OVERLAP = 10       # lines shared between neighboring chunks
+CHUNK_LINES = 30   # default lines per chunk
+OVERLAP = 5        # default lines shared between neighboring chunks
 
 
-def chunk_file(path: str, content: str) -> list[dict]:
+def chunk_file(path: str, content: str, chunk_lines: int = CHUNK_LINES, overlap: int = OVERLAP) -> list[dict]:
     """Split one file into overlapping chunks with line numbers."""
     lines = content.splitlines()
     chunks = []
-    step = CHUNK_LINES - OVERLAP
+    step = chunk_lines - overlap
     for start in range(0, len(lines), step):
-        end = min(start + CHUNK_LINES, len(lines))
+        end = min(start + chunk_lines, len(lines))
         text = "\n".join(lines[start:end])
         if text.strip():  # skip empty chunks
             chunks.append({
@@ -24,11 +24,11 @@ def chunk_file(path: str, content: str) -> list[dict]:
     return chunks
 
 
-def chunk_repo(files: list[dict]) -> list[dict]:
+def chunk_repo(files: list[dict], chunk_lines: int = CHUNK_LINES, overlap: int = OVERLAP) -> list[dict]:
     """Chunk every file in the repo."""
     all_chunks = []
     for f in files:
-        all_chunks.extend(chunk_file(f["path"], f["content"]))
+        all_chunks.extend(chunk_file(f["path"], f["content"], chunk_lines, overlap))
     return all_chunks
 
 
