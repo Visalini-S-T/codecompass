@@ -2,10 +2,12 @@ import re
 import uuid
 
 import numpy as np
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 
-from db import Chunk, Repository, SessionLocal, init_db
+from auth import create_token, get_current_user, hash_password, verify_password
+from db import Chunk, Repository, SessionLocal, User, init_db
 from ingest import clone_repo, read_files
 from chunker import chunk_repo
 from embedder import embed_chunks
@@ -14,6 +16,7 @@ from rag import answer
 app = FastAPI(title="CodeCompass API")
 
 GITHUB_URL = re.compile(r"^https://github\.com/[\w.-]+/[\w.-]+?(\.git)?/?$")
+EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 # Loaded repos kept in memory so we don't re-read the database on every question
 CACHE = {}
@@ -27,6 +30,11 @@ class ChatIn(BaseModel):
     question: str
 
 
+class Credentials(BaseModel):
+    email: str
+    password: str
+
+
 @app.on_event("startup")
 def startup():
     init_db()
@@ -38,6 +46,44 @@ def startup():
             repo.error = "Server restarted during indexing. Add the repo again."
         db.commit()
 
+
+# ---------- Auth ----------
+
+@app.post("/auth/signup", status_code=201)
+def signup(body: Credentials):
+    email = body.email.strip().lower()
+    if not EMAIL.match(email):
+        raise HTTPException(status_code=400, detail="Enter a valid email address")
+    if len(body.password) < 8 or len(body.password.encode()) > 72:
+        raise HTTPException(status_code=400, detail="Password must be 8 to 72 characters")
+    try:
+        with SessionLocal() as db:
+            user = User(email=email, password_hash=hash_password(body.password))
+            db.add(user)
+            db.commit()
+            user_id = user.id
+    except IntegrityError:
+        raise HTTPException(status_code=409, detail="That email is already registered")
+    return {"access_token": create_token(user_id), "token_type": "bearer"}
+
+
+@app.post("/auth/login")
+def login(body: Credentials):
+    email = body.email.strip().lower()
+    with SessionLocal() as db:
+        user = db.query(User).filter(User.email == email).first()
+    # Same message for "no such user" and "wrong password" so attackers learn nothing
+    if user is None or not verify_password(body.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    return {"access_token": create_token(user.id), "token_type": "bearer"}
+
+
+@app.get("/auth/me")
+def me(user: User = Depends(get_current_user)):
+    return {"id": user.id, "email": user.email}
+
+
+# ---------- Indexing ----------
 
 def index_repo(repo_id: str):
     """Background job: clone, chunk, embed, save to the database."""
@@ -100,41 +146,51 @@ def repo_to_dict(repo: Repository) -> dict:
     }
 
 
+def get_own_repo(db, repo_id: str, user: User) -> Repository:
+    """Fetch a repo only if it belongs to this user. Otherwise answer 404."""
+    repo = db.get(Repository, repo_id)
+    if repo is None or repo.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Repo not found")
+    return repo
+
+
+# ---------- Repos (all require login) ----------
+
 @app.post("/repos", status_code=202)
-def add_repo(body: RepoIn, background: BackgroundTasks):
+def add_repo(body: RepoIn, background: BackgroundTasks, user: User = Depends(get_current_user)):
     url = body.url.strip()
     if not GITHUB_URL.match(url):
         raise HTTPException(status_code=400, detail="Only https://github.com/<owner>/<repo> links are allowed")
     repo_id = uuid.uuid4().hex[:8]
     with SessionLocal() as db:
-        db.add(Repository(id=repo_id, url=url, status="PENDING"))
+        db.add(Repository(id=repo_id, user_id=user.id, url=url, status="PENDING"))
         db.commit()
     background.add_task(index_repo, repo_id)
     return {"id": repo_id, "status": "PENDING"}
 
 
 @app.get("/repos")
-def list_repos():
+def list_repos(user: User = Depends(get_current_user)):
     with SessionLocal() as db:
-        repos = db.query(Repository).order_by(Repository.created_at.desc()).all()
+        repos = (
+            db.query(Repository)
+            .filter(Repository.user_id == user.id)
+            .order_by(Repository.created_at.desc())
+            .all()
+        )
         return [repo_to_dict(r) for r in repos]
 
 
 @app.get("/repos/{repo_id}")
-def repo_status(repo_id: str):
+def repo_status(repo_id: str, user: User = Depends(get_current_user)):
     with SessionLocal() as db:
-        repo = db.get(Repository, repo_id)
-        if repo is None:
-            raise HTTPException(status_code=404, detail="Repo not found")
-        return repo_to_dict(repo)
+        return repo_to_dict(get_own_repo(db, repo_id, user))
 
 
 @app.post("/repos/{repo_id}/chat")
-def chat(repo_id: str, body: ChatIn):
+def chat(repo_id: str, body: ChatIn, user: User = Depends(get_current_user)):
     with SessionLocal() as db:
-        repo = db.get(Repository, repo_id)
-        if repo is None:
-            raise HTTPException(status_code=404, detail="Repo not found")
+        repo = get_own_repo(db, repo_id, user)
         if repo.status != "READY":
             raise HTTPException(status_code=409, detail=f"Repo is not ready (status: {repo.status})")
     chunks, embeddings = load_repo_data(repo_id)

@@ -18,10 +18,20 @@ def now():
     return datetime.datetime.now(datetime.timezone.utc)
 
 
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    email = Column(String, unique=True, nullable=False, index=True)
+    password_hash = Column(String, nullable=False)
+    created_at = Column(DateTime, default=now)
+
+
 class Repository(Base):
     __tablename__ = "repositories"
 
     id = Column(String, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     url = Column(String, nullable=False)
     status = Column(String, default="PENDING")   # PENDING, INDEXING, READY, FAILED
     error = Column(Text, nullable=True)
