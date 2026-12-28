@@ -9,7 +9,11 @@ from llm import ask_llm
 PROMPT = """You are a senior engineer helping a new developer understand a codebase.
 Answer ONLY using the code snippets below.
 Cite the file path and line numbers for every claim, like (src/app.py, lines 10-40).
-If the answer is not in the snippets, say you could not find it.
+
+Important rules:
+- If a snippet is only an example or placeholder (for instance a made-up helper such as open_db), do not present it as a feature of the library. Say it is only an example.
+- If the snippets do not show that the library supports what was asked, say clearly that the library does not appear to provide it, and mention what the snippets do show.
+- If the answer is not in the snippets, say you could not find it.
 
 {context}
 
