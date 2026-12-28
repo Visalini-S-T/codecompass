@@ -1,9 +1,11 @@
 import re
 import uuid
 
+import numpy as np
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from pydantic import BaseModel
 
+from db import Chunk, Repository, SessionLocal, init_db
 from ingest import clone_repo, read_files
 from chunker import chunk_repo
 from embedder import embed_chunks
@@ -11,11 +13,10 @@ from rag import answer
 
 app = FastAPI(title="CodeCompass API")
 
-# In memory for now. We replace this with PostgreSQL later.
-REPOS = {}
-
-# Only allow real GitHub repo links
 GITHUB_URL = re.compile(r"^https://github\.com/[\w.-]+/[\w.-]+?(\.git)?/?$")
+
+# Loaded repos kept in memory so we don't re-read the database on every question
+CACHE = {}
 
 
 class RepoIn(BaseModel):
@@ -26,26 +27,77 @@ class ChatIn(BaseModel):
     question: str
 
 
+@app.on_event("startup")
+def startup():
+    init_db()
+    # A job that was running when the server stopped can never finish
+    with SessionLocal() as db:
+        stuck = db.query(Repository).filter(Repository.status.in_(["PENDING", "INDEXING"])).all()
+        for repo in stuck:
+            repo.status = "FAILED"
+            repo.error = "Server restarted during indexing. Add the repo again."
+        db.commit()
+
+
 def index_repo(repo_id: str):
-    """Runs in the background: clone, chunk, embed."""
-    repo = REPOS[repo_id]
-    try:
-        repo["status"] = "INDEXING"
-        path = clone_repo(repo["url"], f"data/repos/{repo_id}")
-        chunks = chunk_repo(read_files(path))
-        repo["chunks"] = chunks
-        repo["embeddings"] = embed_chunks(chunks)
-        repo["status"] = "READY"
-    except Exception as e:
-        repo["status"] = "FAILED"
-        repo["error"] = str(e)[:300]
+    """Background job: clone, chunk, embed, save to the database."""
+    with SessionLocal() as db:
+        repo = db.get(Repository, repo_id)
+        try:
+            repo.status = "INDEXING"
+            db.commit()
+
+            path = clone_repo(repo.url, f"data/repos/{repo_id}")
+            chunks = chunk_repo(read_files(path))
+            embeddings = embed_chunks(chunks).astype(np.float32)
+
+            db.query(Chunk).filter(Chunk.repo_id == repo_id).delete()
+            db.add_all([
+                Chunk(
+                    repo_id=repo_id,
+                    file_path=c["file_path"],
+                    start_line=c["start_line"],
+                    end_line=c["end_line"],
+                    content=c["content"],
+                    embedding=embeddings[i].tobytes(),
+                )
+                for i, c in enumerate(chunks)
+            ])
+            repo.chunk_count = len(chunks)
+            repo.status = "READY"
+            db.commit()
+        except Exception as e:
+            db.rollback()
+            repo = db.get(Repository, repo_id)
+            repo.status = "FAILED"
+            repo.error = str(e)[:300]
+            db.commit()
 
 
-def get_repo_or_404(repo_id: str) -> dict:
-    repo = REPOS.get(repo_id)
-    if repo is None:
-        raise HTTPException(status_code=404, detail="Repo not found")
-    return repo
+def load_repo_data(repo_id: str):
+    """Return (chunks, embeddings) for a repo, using the in-memory cache."""
+    if repo_id in CACHE:
+        return CACHE[repo_id]
+    with SessionLocal() as db:
+        rows = db.query(Chunk).filter(Chunk.repo_id == repo_id).order_by(Chunk.id).all()
+    chunks = [
+        {"file_path": r.file_path, "start_line": r.start_line, "end_line": r.end_line, "content": r.content}
+        for r in rows
+    ]
+    embeddings = np.vstack([np.frombuffer(r.embedding, dtype=np.float32) for r in rows])
+    CACHE[repo_id] = (chunks, embeddings)
+    return CACHE[repo_id]
+
+
+def repo_to_dict(repo: Repository) -> dict:
+    return {
+        "id": repo.id,
+        "url": repo.url,
+        "status": repo.status,
+        "chunk_count": repo.chunk_count,
+        "error": repo.error,
+        "created_at": repo.created_at,
+    }
 
 
 @app.post("/repos", status_code=202)
@@ -54,27 +106,37 @@ def add_repo(body: RepoIn, background: BackgroundTasks):
     if not GITHUB_URL.match(url):
         raise HTTPException(status_code=400, detail="Only https://github.com/<owner>/<repo> links are allowed")
     repo_id = uuid.uuid4().hex[:8]
-    REPOS[repo_id] = {"url": url, "status": "PENDING", "chunks": [], "embeddings": None, "error": None}
+    with SessionLocal() as db:
+        db.add(Repository(id=repo_id, url=url, status="PENDING"))
+        db.commit()
     background.add_task(index_repo, repo_id)
     return {"id": repo_id, "status": "PENDING"}
 
 
+@app.get("/repos")
+def list_repos():
+    with SessionLocal() as db:
+        repos = db.query(Repository).order_by(Repository.created_at.desc()).all()
+        return [repo_to_dict(r) for r in repos]
+
+
 @app.get("/repos/{repo_id}")
 def repo_status(repo_id: str):
-    repo = get_repo_or_404(repo_id)
-    return {
-        "id": repo_id,
-        "url": repo["url"],
-        "status": repo["status"],
-        "chunk_count": len(repo["chunks"]),
-        "error": repo["error"],
-    }
+    with SessionLocal() as db:
+        repo = db.get(Repository, repo_id)
+        if repo is None:
+            raise HTTPException(status_code=404, detail="Repo not found")
+        return repo_to_dict(repo)
 
 
 @app.post("/repos/{repo_id}/chat")
 def chat(repo_id: str, body: ChatIn):
-    repo = get_repo_or_404(repo_id)
-    if repo["status"] != "READY":
-        raise HTTPException(status_code=409, detail=f"Repo is not ready (status: {repo['status']})")
-    text, sources = answer(body.question, repo["chunks"], repo["embeddings"])
+    with SessionLocal() as db:
+        repo = db.get(Repository, repo_id)
+        if repo is None:
+            raise HTTPException(status_code=404, detail="Repo not found")
+        if repo.status != "READY":
+            raise HTTPException(status_code=409, detail=f"Repo is not ready (status: {repo.status})")
+    chunks, embeddings = load_repo_data(repo_id)
+    text, sources = answer(body.question, chunks, embeddings)
     return {"answer": text, "sources": sources}
