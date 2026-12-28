@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { request, setToken, clearToken, getToken } from "./api";
+import Dashboard from "./Dashboard";
 
 export default function App() {
   const [user, setUser] = useState(null);
@@ -45,16 +46,7 @@ export default function App() {
 
   if (checking) return <p className="center">Loading...</p>;
 
-  if (user) {
-    return (
-      <div className="card">
-        <h1>CodeCompass</h1>
-        <p>Logged in as <strong>{user.email}</strong></p>
-        <p className="muted">The repo dashboard comes next.</p>
-        <button onClick={logout}>Log out</button>
-      </div>
-    );
-  }
+  if (user) return <Dashboard user={user} onLogout={logout} />;
 
   return (
     <div className="card">
