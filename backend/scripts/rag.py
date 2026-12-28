@@ -37,6 +37,7 @@ def answer(question: str, chunks, embeddings, top_k: int = 6):
             "file_path": chunk["file_path"],
             "start_line": chunk["start_line"],
             "end_line": chunk["end_line"],
+            "content": chunk["content"],
             "score": round(score, 3),
         }
         for chunk, score in results

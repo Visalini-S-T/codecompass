@@ -3,7 +3,7 @@ import { request } from "./api";
 
 const GITHUB_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+?(\.git)?\/?$/;
 
-export default function Dashboard({ user, onLogout }) {
+export default function Dashboard({ user, onLogout, onOpen }) {
   const [repos, setRepos] = useState([]);
   const [url, setUrl] = useState("");
   const [error, setError] = useState("");
@@ -20,7 +20,6 @@ export default function Dashboard({ user, onLogout }) {
     }
   }, []);
 
-  // Load the list once when the page opens
   useEffect(() => {
     load();
   }, [load]);
@@ -89,7 +88,12 @@ export default function Dashboard({ user, onLogout }) {
                 {(r.status === "PENDING" || r.status === "INDEXING") && "Indexing, this takes about a minute..."}
               </div>
             </div>
-            <span className={`badge ${r.status.toLowerCase()}`}>{r.status}</span>
+            <div className="actions">
+              <span className={`badge ${r.status.toLowerCase()}`}>{r.status}</span>
+              {r.status === "READY" && (
+                <button className="small" onClick={() => onOpen(r)}>Open</button>
+              )}
+            </div>
           </li>
         ))}
       </ul>

@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import { request, setToken, clearToken, getToken } from "./api";
 import Dashboard from "./Dashboard";
+import Chat from "./Chat";
 
 export default function App() {
   const [user, setUser] = useState(null);
+  const [openRepo, setOpenRepo] = useState(null);
   const [checking, setChecking] = useState(!!getToken());
   const [mode, setMode] = useState("login");
   const [email, setEmail] = useState("");
@@ -11,7 +13,6 @@ export default function App() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
-  // On page load: if a token is saved, find out who it belongs to
   useEffect(() => {
     if (!getToken()) return;
     request("/auth/me")
@@ -42,11 +43,16 @@ export default function App() {
   function logout() {
     clearToken();
     setUser(null);
+    setOpenRepo(null);
   }
 
   if (checking) return <p className="center">Loading...</p>;
 
-  if (user) return <Dashboard user={user} onLogout={logout} />;
+  if (user && openRepo) {
+    return <Chat repo={openRepo} onBack={() => setOpenRepo(null)} />;
+  }
+
+  if (user) return <Dashboard user={user} onLogout={logout} onOpen={setOpenRepo} />;
 
   return (
     <div className="card">
