@@ -2,6 +2,7 @@ import re
 import uuid
 
 import numpy as np
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
@@ -14,6 +15,13 @@ from embedder import embed_chunks
 from rag import answer
 
 app = FastAPI(title="CodeCompass API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 GITHUB_URL = re.compile(r"^https://github\.com/[\w.-]+/[\w.-]+?(\.git)?/?$")
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
