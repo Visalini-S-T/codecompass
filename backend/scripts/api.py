@@ -1,18 +1,20 @@
+import json
 import re
 import uuid
 
 import numpy as np
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 
 from auth import create_token, get_current_user, hash_password, verify_password
-from db import Chunk, Repository, SessionLocal, User, init_db
+from db import Chunk, Insight, Message, Repository, SessionLocal, User, init_db, now
 from ingest import clone_repo, read_files
 from chunker import chunk_repo
 from embedder import embed_chunks
 from rag import answer
+from insights import generate_insights
 
 app = FastAPI(title="CodeCompass API")
 
@@ -25,6 +27,8 @@ app.add_middleware(
 
 GITHUB_URL = re.compile(r"^https://github\.com/[\w.-]+/[\w.-]+?(\.git)?/?$")
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+HISTORY_LIMIT = 100   # most recent messages returned per repo
 
 # Loaded repos kept in memory so we don't re-read the database on every question
 CACHE = {}
@@ -195,12 +199,106 @@ def repo_status(repo_id: str, user: User = Depends(get_current_user)):
         return repo_to_dict(get_own_repo(db, repo_id, user))
 
 
+# ---------- Chat and history ----------
+
 @app.post("/repos/{repo_id}/chat")
 def chat(repo_id: str, body: ChatIn, user: User = Depends(get_current_user)):
+    question = body.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Question cannot be empty")
+    if len(question) > 1000:
+        raise HTTPException(status_code=400, detail="Question is too long (max 1000 characters)")
+
     with SessionLocal() as db:
         repo = get_own_repo(db, repo_id, user)
         if repo.status != "READY":
             raise HTTPException(status_code=409, detail=f"Repo is not ready (status: {repo.status})")
+
     chunks, embeddings = load_repo_data(repo_id)
-    text, sources = answer(body.question, chunks, embeddings)
+    text, sources = answer(question, chunks, embeddings)
+
+    # Don't store a failed LLM call as if it were a real answer
+    if text.startswith("[LLM error]"):
+        raise HTTPException(status_code=502, detail="The AI service failed. Please try again.")
+
+    with SessionLocal() as db:
+        db.add(Message(repo_id=repo_id, user_id=user.id, role="user", content=question))
+        db.add(Message(
+            repo_id=repo_id, user_id=user.id, role="bot",
+            content=text, sources_json=json.dumps(sources),
+        ))
+        db.commit()
     return {"answer": text, "sources": sources}
+
+
+@app.get("/repos/{repo_id}/messages")
+def get_messages(repo_id: str, user: User = Depends(get_current_user)):
+    with SessionLocal() as db:
+        get_own_repo(db, repo_id, user)
+        rows = (
+            db.query(Message)
+            .filter(Message.repo_id == repo_id, Message.user_id == user.id)
+            .order_by(Message.id.desc())
+            .limit(HISTORY_LIMIT)
+            .all()
+        )
+    rows.reverse()   # oldest first
+    return [
+        {
+            "role": r.role,
+            "text": r.content,
+            "sources": json.loads(r.sources_json) if r.sources_json else [],
+        }
+        for r in rows
+    ]
+
+
+@app.delete("/repos/{repo_id}/messages")
+def clear_messages(repo_id: str, user: User = Depends(get_current_user)):
+    with SessionLocal() as db:
+        get_own_repo(db, repo_id, user)
+        deleted = (
+            db.query(Message)
+            .filter(Message.repo_id == repo_id, Message.user_id == user.id)
+            .delete()
+        )
+        db.commit()
+    return {"deleted": deleted}
+
+
+# ---------- Overview and onboarding guide ----------
+
+@app.get("/repos/{repo_id}/insights")
+def get_insights(repo_id: str, user: User = Depends(get_current_user)):
+    with SessionLocal() as db:
+        get_own_repo(db, repo_id, user)
+        row = db.get(Insight, repo_id)
+    if row is None:
+        return {"insights": None, "created_at": None}
+    return {"insights": json.loads(row.content_json), "created_at": row.created_at}
+
+
+@app.post("/repos/{repo_id}/insights")
+def create_insights(repo_id: str, user: User = Depends(get_current_user)):
+    with SessionLocal() as db:
+        repo = get_own_repo(db, repo_id, user)
+        if repo.status != "READY":
+            raise HTTPException(status_code=409, detail=f"Repo is not ready (status: {repo.status})")
+        repo_name = repo.url.replace("https://github.com/", "")
+        try:
+            data = generate_insights(db, repo_id, repo_name)
+        except Exception:
+            raise HTTPException(
+                status_code=502,
+                detail="The AI service failed to build the overview. Please try again.",
+            )
+        row = db.get(Insight, repo_id)
+        if row is None:
+            row = Insight(repo_id=repo_id, content_json=json.dumps(data))
+            db.add(row)
+        else:
+            row.content_json = json.dumps(data)
+            row.created_at = now()
+        db.commit()
+        created_at = row.created_at
+    return {"insights": data, "created_at": created_at}

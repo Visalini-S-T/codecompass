@@ -51,5 +51,25 @@ class Chunk(Base):
     embedding = Column(LargeBinary)   # 384 float32 numbers stored as bytes
 
 
+class Message(Base):
+    __tablename__ = "messages"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    repo_id = Column(String, ForeignKey("repositories.id"), index=True, nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    role = Column(String, nullable=False)        # "user" or "bot"
+    content = Column(Text, nullable=False)
+    sources_json = Column(Text, nullable=True)   # the sources list, saved as JSON text
+    created_at = Column(DateTime, default=now)
+
+
+class Insight(Base):
+    __tablename__ = "insights"
+
+    repo_id = Column(String, ForeignKey("repositories.id"), primary_key=True)
+    content_json = Column(Text, nullable=False)   # overview and guide, saved as JSON text
+    created_at = Column(DateTime, default=now)
+
+
 def init_db():
     Base.metadata.create_all(engine)
