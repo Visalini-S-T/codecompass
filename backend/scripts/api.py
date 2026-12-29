@@ -1,10 +1,14 @@
+import datetime
 import json
+import logging
 import re
+import time
 import uuid
 
 import numpy as np
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 
@@ -15,8 +19,33 @@ from chunker import chunk_repo
 from embedder import embed_chunks
 from rag import answer
 from insights import generate_insights
+from llm import LLMError
+from ratelimit import limiter
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("codecompass")
 
 app = FastAPI(title="CodeCompass API")
+
+
+# This middleware must be added BEFORE the CORS middleware below. That way it sits
+# inside CORS, so even a crash returns a JSON error the browser is allowed to read.
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    start = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        log.exception("Unhandled error on %s %s", request.method, request.url.path)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Something went wrong on the server. Please try again."},
+        )
+    if request.method != "OPTIONS":
+        ms = (time.perf_counter() - start) * 1000
+        log.info("%s %s -> %s (%.0f ms)", request.method, request.url.path, response.status_code, ms)
+    return response
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -28,7 +57,14 @@ app.add_middleware(
 GITHUB_URL = re.compile(r"^https://github\.com/[\w.-]+/[\w.-]+?(\.git)?/?$")
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
-HISTORY_LIMIT = 100   # most recent messages returned per repo
+HISTORY_LIMIT = 100        # most recent messages returned per repo
+
+# Limits. Change these numbers to tune them.
+CHAT_PER_MINUTE = 10
+CHAT_PER_DAY = 100
+INSIGHTS_PER_10_MIN = 3
+LOGIN_PER_MINUTE = 10      # per IP address
+SIGNUP_PER_10_MIN = 5      # per IP address
 
 # Loaded repos kept in memory so we don't re-read the database on every question
 CACHE = {}
@@ -47,6 +83,20 @@ class Credentials(BaseModel):
     password: str
 
 
+def client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def llm_http_error(e: LLMError) -> HTTPException:
+    log.warning("LLM failed (%s): %s", e.kind, e)
+    if e.kind == "quota":
+        return HTTPException(
+            status_code=429,
+            detail="The AI service's free quota is used up for now. Please try again in a few minutes.",
+        )
+    return HTTPException(status_code=502, detail="The AI service is not responding. Please try again.")
+
+
 @app.on_event("startup")
 def startup():
     init_db()
@@ -62,7 +112,8 @@ def startup():
 # ---------- Auth ----------
 
 @app.post("/auth/signup", status_code=201)
-def signup(body: Credentials):
+def signup(body: Credentials, request: Request):
+    limiter.check(("signup", client_ip(request)), SIGNUP_PER_10_MIN, 600, "Too many sign-up attempts.")
     email = body.email.strip().lower()
     if not EMAIL.match(email):
         raise HTTPException(status_code=400, detail="Enter a valid email address")
@@ -80,7 +131,8 @@ def signup(body: Credentials):
 
 
 @app.post("/auth/login")
-def login(body: Credentials):
+def login(body: Credentials, request: Request):
+    limiter.check(("login", client_ip(request)), LOGIN_PER_MINUTE, 60, "Too many login attempts.")
     email = body.email.strip().lower()
     with SessionLocal() as db:
         user = db.query(User).filter(User.email == email).first()
@@ -124,7 +176,9 @@ def index_repo(repo_id: str):
             repo.chunk_count = len(chunks)
             repo.status = "READY"
             db.commit()
+            log.info("Indexed repo %s: %d chunks", repo_id, len(chunks))
         except Exception as e:
+            log.exception("Indexing failed for repo %s", repo_id)
             db.rollback()
             repo = db.get(Repository, repo_id)
             repo.status = "FAILED"
@@ -166,6 +220,15 @@ def get_own_repo(db, repo_id: str, user: User) -> Repository:
     return repo
 
 
+def questions_last_24h(db, user_id: int) -> int:
+    since = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) - datetime.timedelta(hours=24)
+    return (
+        db.query(Message)
+        .filter(Message.user_id == user_id, Message.role == "user", Message.created_at >= since)
+        .count()
+    )
+
+
 # ---------- Repos (all require login) ----------
 
 @app.post("/repos", status_code=202)
@@ -203,6 +266,8 @@ def repo_status(repo_id: str, user: User = Depends(get_current_user)):
 
 @app.post("/repos/{repo_id}/chat")
 def chat(repo_id: str, body: ChatIn, user: User = Depends(get_current_user)):
+    limiter.check(("chat", user.id), CHAT_PER_MINUTE, 60, "You're asking too fast.")
+
     question = body.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty")
@@ -213,13 +278,17 @@ def chat(repo_id: str, body: ChatIn, user: User = Depends(get_current_user)):
         repo = get_own_repo(db, repo_id, user)
         if repo.status != "READY":
             raise HTTPException(status_code=409, detail=f"Repo is not ready (status: {repo.status})")
+        if questions_last_24h(db, user.id) >= CHAT_PER_DAY:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Daily limit of {CHAT_PER_DAY} questions reached. Please come back tomorrow.",
+            )
 
     chunks, embeddings = load_repo_data(repo_id)
-    text, sources = answer(question, chunks, embeddings)
-
-    # Don't store a failed LLM call as if it were a real answer
-    if text.startswith("[LLM error]"):
-        raise HTTPException(status_code=502, detail="The AI service failed. Please try again.")
+    try:
+        text, sources = answer(question, chunks, embeddings)
+    except LLMError as e:
+        raise llm_http_error(e)
 
     with SessionLocal() as db:
         db.add(Message(repo_id=repo_id, user_id=user.id, role="user", content=question))
@@ -280,6 +349,7 @@ def get_insights(repo_id: str, user: User = Depends(get_current_user)):
 
 @app.post("/repos/{repo_id}/insights")
 def create_insights(repo_id: str, user: User = Depends(get_current_user)):
+    limiter.check(("insights", user.id), INSIGHTS_PER_10_MIN, 600, "Overview generation is limited.")
     with SessionLocal() as db:
         repo = get_own_repo(db, repo_id, user)
         if repo.status != "READY":
@@ -287,11 +357,11 @@ def create_insights(repo_id: str, user: User = Depends(get_current_user)):
         repo_name = repo.url.replace("https://github.com/", "")
         try:
             data = generate_insights(db, repo_id, repo_name)
+        except LLMError as e:
+            raise llm_http_error(e)
         except Exception:
-            raise HTTPException(
-                status_code=502,
-                detail="The AI service failed to build the overview. Please try again.",
-            )
+            log.exception("Overview generation failed for repo %s", repo_id)
+            raise HTTPException(status_code=502, detail="Could not build the overview. Please try again.")
         row = db.get(Insight, repo_id)
         if row is None:
             row = Insight(repo_id=repo_id, content_json=json.dumps(data))
